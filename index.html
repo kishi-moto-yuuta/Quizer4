@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>AI雑学通知アプリ</title>
+  <meta name="theme-color" content="#0ea5e9" />
+  
+  <!-- Tailwind CSS の読み込み -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <!-- ESM (ES Modules) をブラウザで解決するための Import Map -->
+  <script type="importmap">
+    {
+      "imports": {
+        "react": "https://esm.sh/react@18.2.0",
+        "react/jsx-runtime": "https://esm.sh/react@18.2.0/jsx-runtime",
+        "react-dom/client": "https://esm.sh/react-dom@18.2.0/client",
+        "lucide-react": "https://esm.sh/lucide-react@0.344.0"
+      }
+    }
+  </script>
+  
+  <!-- ブラウザ上でJSXをコンパイルする Babel Standalone -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <!-- スタイル定義 (Reactから移行) -->
+  <style>
+    body, html, #root { height: 100%; margin: 0; padding: 0; }
+    .pb-safe { padding-bottom: env(safe-area-inset-bottom, 16px); }
+    
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes slideUp { from { opacity: 0; transform: translateY(15px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes bounceIn { 
+      0% { opacity: 0; transform: translate(-50%, -30px) scale(0.9); } 
+      50% { opacity: 1; transform: translate(-50%, 5px) scale(1.02); } 
+      100% { opacity: 1; transform: translate(-50%, 0) scale(1); } 
+    }
+    .animate-fade-in { animation: fadeIn 0.4s cubic-bezier(0.16, 1, 0.3, 1) forwards; }
+    .animate-slide-up { animation: slideUp 0.5s cubic-bezier(0.16, 1, 0.3, 1) forwards; }
+    .animate-bounce-in { animation: bounceIn 0.6s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800 font-sans selection:bg-sky-200">
+  <div id="root"></div>
+
+  <!-- アプリケーションのコード -->
+  <script type="text/babel" data-type="module">
+    import React, { useState, useEffect, useCallback, useRef } from 'react';
+    import { createRoot } from 'react-dom/client';
+    import { 
+      Bell, BellOff, ChevronLeft, Lightbulb, Play, BookOpen, Info, 
+      CheckCircle2, Loader2, Sparkles, Settings, Home, ListFilter, Tag, Key
+    } from 'lucide-react';
+
+    // APIフェッチ失敗時のフォールバック用データ
+    const FALLBACK_TRIVIA = [
+      { genre: "自然科学", title: "バナナは「木」ではなく「草」", content: "バナナの木と呼ばれる部分は、実は葉の鞘が重なり合ってできた偽茎（ぎけい）であり、植物学的には巨大な草に分類されます。" },
+      { genre: "生活", title: "ケチャップの意外な語源", content: "ケチャップの語源は、中国の魚醤（魚の塩漬けの発酵液）である「鮭汁（ケーチャップ）」だと言われています。" },
+      { genre: "地歴", title: "エッフェル塔は夏に伸びる", content: "鉄でできているエッフェル塔は、夏の暑さで金属が熱膨張するため、冬よりも約15センチメートルほど高くなります。" },
+      { genre: "エンタメ", title: "ミッキーマウスの最初の名前", content: "ウォルト・ディズニーは当初、彼を「モーティマー・マウス」と名付けようとしましたが、妻の反対にあい「ミッキー」に変更されました。" },
+      { genre: "スポーツ", title: "ゴルフボールのへこみの秘密", content: "ディンプルと呼ばれるあのへこみがあることで、空気抵抗が減り、滑らかなボールの約2倍の距離を飛ばすことができます。" }
+    ];
+
+    const ALL_GENRES = ['自然科学', '社会', '地歴', '生活', 'エンタメ', 'スポーツ', '文学'];
+
+    function App() {
+      // --- 状態管理 ---
+      const [activeTab, setActiveTab] = useState('home'); // 'home', 'history', 'settings'
+      const [activeView, setActiveView] = useState('main'); // タブ内の画面遷移用 ('main', 'detail' など)
+      
+      // データ・設定
+      const [triviaList, setTriviaList] = useState(() => {
+        const saved = localStorage.getItem('trivia_list');
+        if (saved) {
+          try {
+            return JSON.parse(saved);
+          } catch (e) {}
+        }
+        return [];
+      }); 
+      const [selectedTriviaId, setSelectedTriviaId] = useState(null);
+      const [intervalMins, setIntervalMins] = useState(60); // 通知頻度（分）
+      const [selectedGenres, setSelectedGenres] = useState(ALL_GENRES); // 選択中のジャンル
+      const [apiKeyInput, setApiKeyInput] = useState(() => localStorage.getItem('gemini_api_key') || ''); // APIキー
+      
+      // 通知関連
+      const [isNotifying, setIsNotifying] = useState(false);
+      const [permissionStatus, setPermissionStatus] = useState('default');
+      const [inAppNotice, setInAppNotice] = useState(null);
+      const [isGenerating, setIsGenerating] = useState(false);
+      
+      const timerRef = useRef(null);
+      
+      // 端末判定 (iOS向け案内用)
+      const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
+      const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone;
+
+      // 初期設定とPWAマニフェスト
+      useEffect(() => {
+        if ('Notification' in window) {
+          setPermissionStatus(Notification.permission);
+        }
+        
+        // 設定の読み込み
+        const savedInterval = localStorage.getItem('trivia_interval_mins');
+        const savedGenres = localStorage.getItem('trivia_genres');
+        if (savedInterval) setIntervalMins(parseInt(savedInterval, 10));
+        if (savedGenres) {
+          try {
+            const parsed = JSON.parse(savedGenres);
+            if (Array.isArray(parsed) && parsed.length > 0) setSelectedGenres(parsed);
+          } catch (e) {}
+        }
+        
+        // PWAマニフェストの動的生成
+        const manifest = {
+          name: "AI雑学通知", short_name: "AI雑学", start_url: ".", display: "standalone",
+          background_color: "#f8fafc", theme_color: "#0ea5e9", // 知的なブルー系に変更
+          icons: [{
+            src: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%230ea5e9'%3E%3Cpath d='M12 3c-4.97 0-9 4.03-9 9s4.03 9 9 9 9-4.03 9-9-4.03-9-9-9zm1 15h-2v-6h2v6zm0-8h-2V7h2v3z'/%3E%3C/svg%3E",
+            sizes: "192x192", type: "image/svg+xml"
+          }]
+        };
+        const manifestURL = URL.createObjectURL(new Blob([JSON.stringify(manifest)], { type: 'application/json' }));
+        let link = document.querySelector('link[rel="manifest"]');
+        if (!link) {
+          link = document.createElement('link'); link.rel = 'manifest'; document.head.appendChild(link);
+        }
+        link.href = manifestURL;
+      }, []);
+
+      // 設定の保存
+      useEffect(() => {
+        localStorage.setItem('trivia_interval_mins', intervalMins.toString());
+        localStorage.setItem('trivia_genres', JSON.stringify(selectedGenres));
+        localStorage.setItem('gemini_api_key', apiKeyInput);
+      }, [intervalMins, selectedGenres, apiKeyInput]);
+
+      // 雑学履歴の保存（永続化）
+      useEffect(() => {
+        localStorage.setItem('trivia_list', JSON.stringify(triviaList));
+      }, [triviaList]);
+
+      // --- API連携 (Gemini) ---
+      const generateTriviaFromGemini = async () => {
+        // 環境の判定: Canvas環境か外部環境(GitHub Pages等)か
+        const isCanvasEnv = typeof __app_id !== 'undefined';
+        let apiKeyToUse = "";
+        
+        if (!isCanvasEnv) {
+          // 外部環境の場合はユーザーが入力したAPIキーを使用
+          apiKeyToUse = apiKeyInput;
+        }
+        
+        // 選択されたジャンルからランダムに1つ選ぶ
+        const targetGenre = selectedGenres[Math.floor(Math.random() * selectedGenres.length)];
+        
+        // 過去30日以内の同じジャンルの雑学タイトルを抽出し、プロンプトの除外リストを作成
+        const thirtyDaysAgo = Date.now() - (30 * 24 * 60 * 60 * 1000);
+        const recentTitles = triviaList
+          .filter(t => (t.createdAt || 0) > thirtyDaysAgo && t.genre === targetGenre)
+          .map(t => t.title);
+          
+        let excludePrompt = "";
+        if (recentTitles.length > 0) {
+          // AIに直近の話題を伝え、重複を避けるよう強く指示する
+          excludePrompt = `\n- 重複を避けるため、以下のテーマは【絶対に】避けて、全く別の話題にしてください：\n  ${recentTitles.join(', ')}`;
+        }
+        
+        const getFallback = () => {
+          const fallbackList = FALLBACK_TRIVIA.filter(t => selectedGenres.includes(t.genre));
+          const sourceList = fallbackList.length > 0 ? fallbackList : FALLBACK_TRIVIA;
+          const fallback = sourceList[Math.floor(Math.random() * sourceList.length)];
+          return { id: Date.now().toString() + Math.random().toString(36).substr(2, 9), createdAt: Date.now(), ...fallback };
+        };
+
+        // 外部環境でAPIキーが設定されていない場合はフォールバック
+        if (!isCanvasEnv && !apiKeyToUse) {
+            console.warn("APIキーが設定されていないため、フォールバックデータを使用します。設定画面からGemini APIキーを入力してください。");
+            return getFallback();
+        }
+
+        // ★修正点：環境に合わせてモデル名を切り替える（外部環境では一般公開されている1.5-flashを使用）
+        const modelName = isCanvasEnv ? "gemini-2.5-flash-preview-09-2025" : "gemini-1.5-flash";
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKeyToUse}`;
+        
+        const payload = {
+          contents: [{
+            parts: [{ 
+              text: `「${targetGenre}」のジャンルに関する、面白くてためになる雑学を1つ教えてください。\n条件:\n- タイトルは短く魅力的に。\n- 本文は2〜3文でわかりやすく。\n- ユーザーが「へぇ！」と思うような意外性のある内容にしてください。${excludePrompt}` 
+            }]
+          }],
+          systemInstruction: {
+            parts: [{ text: "あなたは博識な雑学案内人です。正確で面白い知識を提供してください。" }]
+          },
+          generationConfig: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: "OBJECT",
+              properties: {
+                genre: { type: "STRING" },
+                title: { type: "STRING" },
+                content: { type: "STRING" }
+              },
+              required: ["genre", "title", "content"]
+            }
+          }
+        };
+
+        const delays = [1000, 2000, 4000, 8000];
+        for (let i = 0; i < 4; i++) {
+          try {
+            const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+            
+            // ★修正点：エラー時に詳細を出力する
+            if (!response.ok) {
+              const errData = await response.json().catch(() => ({}));
+              console.error("Gemini API Error:", response.status, errData);
+              throw new Error(`API Error: ${response.status}`);
+            }
+            
+            const data = await response.json();
+            const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+            
+            if (text) {
+              const parsed = JSON.parse(text);
+              return {
+                id: Date.now().toString() + Math.random().toString(36).substr(2, 9),
+                createdAt: Date.now(),
+                ...parsed
+              };
+            }
+          } catch (error) {
+            if (i === 3) return getFallback();
+            await new Promise(resolve => setTimeout(resolve, delays[i]));
+          }
+        }
+      };
+
+      // --- 通知の実行処理 ---
+      const triggerNotification = useCallback(async () => {
+        if (isGenerating) return;
+        setIsGenerating(true);
+
+        try {
+          const newTrivia = await generateTriviaFromGemini();
+          
+          setTriviaList(prev => [newTrivia, ...prev]);
+
+          if ('Notification' in window && Notification.permission === 'granted') {
+            const notification = new Notification('💡 新しい雑学が届きました', {
+              body: newTrivia.title, 
+              icon: 'https://cdn-icons-png.flaticon.com/512/3203/3203598.png', 
+              tag: `trivia-timer`, 
+              requireInteraction: true
+            });
+            notification.onclick = function(event) {
+              event.preventDefault(); window.focus();
+              setSelectedTriviaId(newTrivia.id); setActiveTab('history'); setActiveView('detail'); notification.close();
+            };
+          } else {
+            setInAppNotice(newTrivia);
+            setTimeout(() => setInAppNotice(null), 8000);
+          }
+          
+          localStorage.setItem('lastTriviaNotificationTime', Date.now().toString());
+        } finally {
+          setIsGenerating(false);
+        }
+      }, [isGenerating, selectedGenres, apiKeyInput]);
+
+      // --- 定期実行タイマー ---
+      useEffect(() => {
+        if (!isNotifying) {
+          if (timerRef.current) clearInterval(timerRef.current);
+          return;
+        }
+
+        timerRef.current = setInterval(() => {
+          const now = new Date();
+          const hour = now.getHours();
+
+          // 午前7時から午後10時の間のみ判定
+          if (hour >= 7 && hour <= 22) {
+            const lastNotified = parseInt(localStorage.getItem('lastTriviaNotificationTime') || '0', 10);
+            if (Date.now() - lastNotified >= intervalMins * 60 * 1000) {
+              triggerNotification();
+            }
+          }
+        }, 60000); // 1分ごとにチェック
+
+        return () => clearInterval(timerRef.current);
+      }, [isNotifying, intervalMins, triggerNotification]);
+
+      // 通知許可トグル
+      const toggleNotifications = async () => {
+        if (isNotifying) {
+          setIsNotifying(false);
+          return;
+        }
+
+        if (!('Notification' in window)) {
+          alert("ブラウザが通知に対応していません。アプリ内通知でお試しください。");
+          setIsNotifying(true);
+          return;
+        }
+
+        if (Notification.permission === 'granted') {
+          setIsNotifying(true);
+          localStorage.setItem('lastTriviaNotificationTime', Date.now().toString());
+        } else if (Notification.permission !== 'denied') {
+          const permission = await Notification.requestPermission();
+          setPermissionStatus(permission);
+          if (permission === 'granted') {
+            setIsNotifying(true);
+            localStorage.setItem('lastTriviaNotificationTime', Date.now().toString());
+          } else alert("通知が許可されませんでした。");
+        } else {
+          alert("通知がブロックされています。ブラウザの設定を変更してください。");
+        }
+      };
+
+      const toggleGenre = (genre) => {
+        setSelectedGenres(prev => {
+          if (prev.includes(genre)) {
+            // 最低1つは選択状態にする
+            if (prev.length === 1) return prev;
+            return prev.filter(g => g !== genre);
+          } else {
+            return [...prev, genre];
+          }
+        });
+      };
+
+
+      // --- UI Components ---
+
+      const HomeTab = () => (
+        <div className="flex flex-col h-full space-y-5 animate-fade-in pb-20">
+          
+          {isIOS && !isStandalone && (
+            <div className="bg-sky-50 p-4 rounded-xl border border-sky-200 flex items-start space-x-3 text-xs text-sky-800 shadow-sm">
+              <Info size={18} className="shrink-0 mt-0.5 text-sky-600" />
+              <p>
+                <strong>iOSでの通知について:</strong><br/>
+                画面下部の「共有」ボタンから<strong>「ホーム画面に追加」</strong>してください。<br/>
+                追加したアプリアイコンから開くことで、OSの制限を回避して通知を受け取りやすくなります。
+              </p>
+            </div>
+          )}
+
+          <div className="bg-white p-6 rounded-3xl shadow-sm border border-sky-100 text-center relative overflow-hidden">
+            <div className="absolute -top-10 -right-10 text-sky-50 opacity-50"><Sparkles size={120} /></div>
+            <div className="w-16 h-16 bg-gradient-to-br from-sky-400 to-blue-500 text-white rounded-full flex items-center justify-center mx-auto mb-4 relative z-10 shadow-lg shadow-sky-200">
+              <Lightbulb size={28} />
+            </div>
+            <h2 className="text-xl font-bold text-slate-800 mb-1 relative z-10">雑学のお届け設定</h2>
+            <p className="text-slate-500 text-sm mb-6 relative z-10 font-medium">
+              {intervalMins}分に1回、AIが選んだ面白い雑学を通知します。
+            </p>
+
+            <button
+              onClick={toggleNotifications}
+              className={`w-full py-4 rounded-2xl font-bold text-white shadow-md transition-all flex items-center justify-center space-x-2 relative z-10 ${
+                isNotifying 
+                  ? 'bg-rose-500 hover:bg-rose-600 shadow-rose-200' 
+                  : 'bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-600 hover:to-blue-700 shadow-sky-200'
+              }`}
+            >
+              {isNotifying ? (
+                <><BellOff size={20} /> <span className="text-base">通知を停止する</span></>
+              ) : (
+                <><Bell size={20} /> <span className="text-base">通知をオンにする</span></>
+              )}
+            </button>
+            
+            {isNotifying && (
+              <p className="mt-4 text-xs text-sky-600 flex items-center justify-center font-bold relative z-10">
+                <CheckCircle2 size={16} className="mr-1" />
+                バックグラウンドで監視中です
+              </p>
+            )}
+          </div>
+
+          <button
+            onClick={triggerNotification}
+            disabled={isGenerating}
+            className="bg-white p-5 rounded-3xl shadow-sm border border-slate-100 flex items-center justify-between hover:bg-slate-50 transition-colors disabled:opacity-70 disabled:cursor-not-allowed w-full group"
+          >
+            <div className="flex items-center space-x-4">
+              <div className={`w-12 h-12 rounded-full flex items-center justify-center shadow-inner ${isGenerating ? 'bg-slate-100 text-slate-500' : 'bg-amber-100 text-amber-500 group-hover:scale-110 transition-transform'}`}>
+                {isGenerating ? <Loader2 size={24} className="animate-spin" /> : <Play size={24} className="ml-1" />}
+              </div>
+              <div className="text-left">
+                <span className="block font-bold text-slate-800 text-lg">
+                  {isGenerating ? 'AIが生成中...' : '今すぐ1つ読む'}
+                </span>
+                <span className="block text-xs text-slate-500 font-medium">通知を待たずに新しい雑学を取得します</span>
+              </div>
+            </div>
+            <ChevronLeft size={20} className="text-slate-300 rotate-180" />
+          </button>
+        </div>
+      );
+
+      const HistoryTab = () => {
+        if (activeView === 'detail') {
+          const trivia = triviaList.find(t => t.id === selectedTriviaId);
+          
+          if (!trivia) return <div className="text-center mt-10" onClick={() => setActiveView('main')}>戻る</div>;
+
+          return (
+            <div className="flex flex-col h-full animate-fade-in pb-20">
+              <button onClick={() => setActiveView('main')} className="self-start flex items-center text-slate-500 hover:text-slate-800 mb-4 transition-colors font-bold bg-white px-4 py-2 rounded-full shadow-sm">
+                <ChevronLeft size={20} /> 戻る
+              </button>
+              
+              <div className="bg-white rounded-3xl shadow-sm border border-slate-100 overflow-hidden flex-grow flex flex-col relative">
+                <div className="absolute top-0 left-0 w-full h-32 bg-gradient-to-b from-sky-50 to-white opacity-50 pointer-events-none"></div>
+                
+                <div className="p-8 flex flex-col flex-grow relative z-10">
+                  <div className="flex items-center space-x-2 mb-6">
+                    <span className="bg-sky-100 text-sky-700 px-3 py-1 rounded-full text-xs font-bold flex items-center">
+                      <Tag size={12} className="mr-1" /> {trivia.genre}
+                    </span>
+                  </div>
+                  
+                  <h2 className="text-2xl font-black text-slate-800 leading-snug mb-8">
+                    {trivia.title}
+                  </h2>
+                  
+                  <div className="bg-slate-50 rounded-2xl p-6 border border-slate-100">
+                    <p className="text-slate-700 text-base font-medium leading-relaxed">
+                      {trivia.content}
+                    </p>
+                  </div>
+                  
+                  <div className="mt-auto pt-8 flex justify-center">
+                    <div className="w-16 h-1 bg-slate-100 rounded-full"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        }
+
+        // List View
+        return (
+          <div className="flex flex-col h-full animate-fade-in pb-20">
+            <h2 className="text-2xl font-black text-slate-800 flex items-center mb-6 pl-2">
+              雑学ノート <span className="ml-2 text-sm font-bold text-sky-500 bg-sky-100 px-2 py-0.5 rounded-full">{triviaList.length}</span>
+            </h2>
+
+            {triviaList.length === 0 ? (
+              <div className="text-center text-slate-400 mt-20">
+                <BookOpen size={48} className="mx-auto mb-4 opacity-20" />
+                <p className="font-medium">まだ雑学がありません。<br/>通知を受け取るとここに蓄積されます。</p>
+              </div>
+            ) : (
+              <div className="space-y-3 overflow-y-auto pb-6 px-1">
+                {triviaList.map((trivia) => (
+                  <button
+                    key={trivia.id}
+                    onClick={() => { setSelectedTriviaId(trivia.id); setActiveView('detail'); }}
+                    className="w-full text-left bg-white p-5 rounded-2xl shadow-sm border border-slate-100 hover:border-sky-300 active:scale-95 transition-all group"
+                  >
+                    <div className="flex items-center mb-2">
+                      <span className="text-[10px] font-bold text-sky-600 bg-sky-50 px-2 py-0.5 rounded-md">
+                        {trivia.genre}
+                      </span>
+                    </div>
+                    <p className="font-bold text-slate-800 text-base leading-relaxed line-clamp-2">
+                      {trivia.title}
+                    </p>
+                    <p className="text-sm text-slate-500 mt-1 line-clamp-1">
+                      {trivia.content}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      };
+
+      const SettingsTab = () => (
+        <div className="flex flex-col h-full animate-fade-in pb-20">
+          <h2 className="text-2xl font-black text-slate-800 mb-6 pl-2">設定</h2>
+          
+          <div className="space-y-6">
+            {/* APIキー設定 (外部環境用) */}
+            <div className="bg-white p-6 rounded-3xl shadow-sm border border-slate-100">
+              <div className="flex items-center mb-4 text-slate-800 font-bold">
+                <Key size={20} className="text-amber-500 mr-2" />
+                Gemini APIキー
+              </div>
+              <p className="text-xs text-slate-500 mb-4 font-medium">
+                GitHub Pages等で利用する場合は、ご自身のGemini APIキーを入力してください。<br/>
+                ※入力したキーはブラウザにのみ安全に保存されます。
+              </p>
+              
+              <input 
+                type="password" 
+                value={apiKeyInput}
+                onChange={(e) => setApiKeyInput(e.target.value)}
+                placeholder="AIzaSy..." 
+                className="w-full p-3 border border-slate-200 rounded-xl text-sm focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 transition-all"
+              />
+            </div>
+
+            {/* 通知頻度設定 */}
+            <div className="bg-white p-6 rounded-3xl shadow-sm border border-slate-100">
+              <div className="flex items-center mb-4 text-slate-800 font-bold">
+                <Bell size={20} className="text-sky-500 mr-2" />
+                通知の頻度
+              </div>
+              <p className="text-xs text-slate-500 mb-4 font-medium">何分おきに新しい雑学を受け取るか設定します。</p>
+              
+              <div className="grid grid-cols-2 gap-3">
+                {[15, 30, 60, 120].map(mins => (
+                  <button
+                    key={mins}
+                    onClick={() => setIntervalMins(mins)}
+                    className={`py-3 rounded-xl font-bold text-sm transition-all border ${
+                      intervalMins === mins 
+                        ? 'bg-sky-50 border-sky-500 text-sky-700 shadow-sm' 
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    {mins === 60 ? '1時間' : mins === 120 ? '2時間' : `${mins}分`}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* ジャンル設定 */}
+            <div className="bg-white p-6 rounded-3xl shadow-sm border border-slate-100">
+              <div className="flex items-center mb-4 text-slate-800 font-bold">
+                <ListFilter size={20} className="text-emerald-500 mr-2" />
+                興味のあるジャンル
+              </div>
+              <p className="text-xs text-slate-500 mb-4 font-medium">通知してほしいジャンルを選んでください。（複数選択可）</p>
+              
+              <div className="flex flex-wrap gap-2">
+                {ALL_GENRES.map(genre => {
+                  const isSelected = selectedGenres.includes(genre);
+                  return (
+                    <button
+                      key={genre}
+                      onClick={() => toggleGenre(genre)}
+                      className={`px-4 py-2 rounded-full font-bold text-sm transition-all border ${
+                        isSelected
+                          ? 'bg-emerald-500 border-emerald-500 text-white shadow-sm'
+                          : 'bg-white border-slate-200 text-slate-500 hover:border-emerald-300'
+                      }`}
+                    >
+                      {genre}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+
+      return (
+        <div className="relative overflow-hidden flex flex-col h-full">
+          {/* メインコンテンツ */}
+          <main className="flex-1 max-w-md w-full mx-auto p-4 overflow-y-auto pt-8">
+            {activeTab === 'home' && <HomeTab />}
+            {activeTab === 'history' && <HistoryTab />}
+            {activeTab === 'settings' && <SettingsTab />}
+          </main>
+
+          {/* iOS風 ボトムナビゲーション */}
+          <nav className="fixed bottom-0 left-0 right-0 bg-white/80 backdrop-blur-md border-t border-slate-200 pb-safe z-40">
+            <div className="max-w-md mx-auto flex justify-around items-center h-16 px-2">
+              {[
+                { id: 'home', icon: Home, label: 'ホーム' },
+                { id: 'history', icon: BookOpen, label: 'ノート' },
+                { id: 'settings', icon: Settings, label: '設定' }
+              ].map(tab => {
+                const Icon = tab.icon;
+                const isActive = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    onClick={() => { setActiveTab(tab.id); setActiveView('main'); }}
+                    className={`flex flex-col items-center justify-center w-full h-full space-y-1 transition-colors ${isActive ? 'text-sky-600' : 'text-slate-400 hover:text-slate-600'}`}
+                  >
+                    <div className={`p-1 rounded-full ${isActive ? 'bg-sky-100' : 'bg-transparent'}`}>
+                      <Icon size={22} strokeWidth={isActive ? 2.5 : 2} />
+                    </div>
+                    <span className="text-[10px] font-bold">{tab.label}</span>
+                  </button>
+                )
+              })}
+            </div>
+          </nav>
+
+          {/* アプリ内通知フォールバック */}
+          {inAppNotice && (
+            <div className="fixed top-12 left-1/2 transform -translate-x-1/2 w-11/12 max-w-sm z-50 animate-bounce-in">
+              <div 
+                onClick={() => {
+                  setSelectedTriviaId(inAppNotice.id); setActiveTab('history'); setActiveView('detail'); setInAppNotice(null);
+                }}
+                className="bg-slate-800 text-white p-4 rounded-2xl shadow-2xl cursor-pointer flex items-start space-x-3 border border-slate-700"
+              >
+                <div className="bg-gradient-to-br from-sky-400 to-blue-500 text-white rounded-full p-2 shrink-0 shadow-lg">
+                  <Lightbulb size={20} />
+                </div>
+                <div className="flex-1">
+                  <div className="flex items-center space-x-2 mb-1">
+                    <span className="text-xs font-bold text-sky-300">💡 新しい雑学</span>
+                    <span className="text-[10px] bg-slate-700 px-1.5 py-0.5 rounded text-slate-300">{inAppNotice.genre}</span>
+                  </div>
+                  <p className="text-sm font-medium leading-snug line-clamp-1">{inAppNotice.title}</p>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // アプリケーションのマウント
+    const root = createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
